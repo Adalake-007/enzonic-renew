@@ -997,13 +997,15 @@ def handle_client_trust(sb, since):
     used = set(USED_CODES)
     for attempt in range(1, 3):
         if attempt > 1:
-            log("🔁 重新请求一封验证码邮件")
-            js(sb, CLICK_RESEND_JS, False)
+            log("🔁 没读到验证码，点 Resend 再要一封")
+            if not js(sb, CLICK_RESEND_JS, False):
+                log("⚠️ 没找到 Resend 按钮")
+                return False
             sb.sleep(3)
             since = utc_now()
-        code = fetch_email_code(since, used_codes=used)
+        code = fetch_email_code(since, used_codes=used, timeout=45 if attempt == 1 else 50)
         if not code:
-            return False
+            continue
         used.add(code)
         USED_CODES.add(code)
         fill_verification_code(sb, code)
