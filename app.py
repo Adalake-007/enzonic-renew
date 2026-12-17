@@ -93,6 +93,25 @@ def gmail_code_ready():
     return bool(GMAIL_USER and GMAIL_APP_PASSWORD)
 
 
+def _find_email_address_id(obj, depth=0):
+    """在 Clerk sign_in 对象里找 email_address_id（email_code 因子需要它）。"""
+    if depth > 5:
+        return ""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "email_address_id" and isinstance(value, str) and value:
+                return value
+            found = _find_email_address_id(value, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_email_address_id(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
 def _decode_mime_words(value):
     try:
         parts = email.header.decode_header(value or "")
@@ -421,7 +440,7 @@ class Panel:
             log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
             if status in ("needs_client_trust", "needs_second_factor"):
                 log("ℹ️ 当前设备未受信任，Clerk 要求邮箱验证码")
-                if self._clerk_email_code(clerk, attempt.get("id")):
+                if self._clerk_email_code(clerk, attempt):
                     return True
             if status in ("needs_client_trust", "needs_second_factor", "needs_new_password"):
                 log("ℹ️ 将回退到浏览器登录完成邮箱验证码")
@@ -446,8 +465,10 @@ class Panel:
             return False
         return self._clerk_exchange(sid, user, token)
 
-    def _clerk_email_code(self, clerk, sign_in_id):
+    def _clerk_email_code(self, clerk, sign_in):
         """API 路径：对 needs_client_trust 的 sign-in 走 email_code 因子，从 Gmail 读码提交。"""
+        sign_in = sign_in or {}
+        sign_in_id = sign_in.get("id") or ""
         if not sign_in_id:
             log("⚠️ Clerk 未返回 sign_in id，无法自动提交邮箱验证码")
             return False
@@ -457,21 +478,31 @@ class Panel:
 
         since = utc_now()
         log("📨 请求 Clerk 发送邮箱验证码")
+        payload = {"strategy": "email_code"}
+        email_address_id = _find_email_address_id(sign_in)
+        if email_address_id:
+            payload["email_address_id"] = email_address_id
+        prepared = None
         try:
             resp = clerk.post(
                 f"{CLERK_URL}/v1/client/sign_ins/{sign_in_id}/prepare_first_factor?{CLERK_QS}",
-                data={"strategy": "email_code"},
+                data=payload,
             )
             note = ""
             try:
                 body = resp.json()
-                note = str(body.get("errors") or body.get("message") or "")[:120]
+                note = str(body.get("errors") or body.get("message") or "")[:160]
             except Exception:
                 pass
+            prepared = resp.status_code < 400
             log(f"ℹ️ prepare_first_factor(email_code): HTTP {resp.status_code}"
                 + (f" {note}" if note else ""))
         except Exception as exc:
             log(f"⚠️ prepare_first_factor 异常: {type(exc).__name__}: {str(exc)[:120]}")
+
+        if prepared is False:
+            log("ℹ️ Clerk 没接受 API 发码请求（未发邮件），直接走浏览器登录")
+            return False
 
         code = fetch_email_code(since)
         if not code:
