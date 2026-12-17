@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os, re, sys, json, time, random, ctypes, secrets, subprocess, datetime, urllib.parse
+import email, email.header, email.utils, html, imaplib
 import requests
 
 for _stream in (sys.stdout, sys.stderr):
@@ -21,6 +22,8 @@ PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码必填
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 CLERK_CLIENT  = os.environ.get("CLERK_CLIENT") or ""    # Clerk __client cookie，可选；配置后免密码免验证码
+GMAIL_APP_PASSWORD = (os.environ.get("GMAIL_APP_PASSWORD") or "").replace(" ", "").strip()  # Gmail 应用专用密码，用于自动读取 6 位邮箱验证码
+GMAIL_USER    = (os.environ.get("GMAIL_USER") or "").strip() or EMAIL  # 读验证码的 Gmail 账号，默认与 EMAIL 相同
 
 IS_PROXY     = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
@@ -71,6 +74,159 @@ def fmt_dt(value):
     if not dt:
         return "（未知）"
     return dt.astimezone(BJ_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+# ---------------- Gmail 验证码读取 (IMAP, 仅标准库) ----------------
+
+GMAIL_IMAP_HOST   = "imap.gmail.com"
+GMAIL_IMAP_PORT   = 993
+CODE_FROM_KEYWORD = "enzonic.com"   # 验证码邮件发件人包含该关键字
+CODE_WAIT_SECONDS = 60              # 单次等待验证码的最长时间
+CODE_POLL_SECONDS = 4               # 轮询间隔
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def gmail_code_ready():
+    return bool(GMAIL_USER and GMAIL_APP_PASSWORD)
+
+
+def _decode_mime_words(value):
+    try:
+        parts = email.header.decode_header(value or "")
+    except Exception:
+        return value or ""
+    out = []
+    for raw, enc in parts:
+        if isinstance(raw, bytes):
+            try:
+                out.append(raw.decode(enc or "utf-8", "replace"))
+            except Exception:
+                out.append(raw.decode("utf-8", "replace"))
+        else:
+            out.append(raw)
+    return "".join(out)
+
+
+def _message_text(msg):
+    """把主题与正文拼成纯文本，只用于提取验证码（不打印、不落盘）。"""
+    chunks = []
+    subject = _decode_mime_words(msg.get("Subject", ""))
+    if subject:
+        chunks.append(subject)
+    parts = msg.walk() if msg.is_multipart() else [msg]
+    for part in parts:
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            raw = part.get_payload(decode=True)
+        except Exception:
+            continue
+        if not raw:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            text = raw.decode(charset, "replace")
+        except Exception:
+            text = raw.decode("utf-8", "replace")
+        if ctype == "text/html":
+            text = re.sub(r"(?is)<(script|style).*?</\1>", " ", text)
+            text = re.sub(r"(?s)<[^>]+>", " ", text)
+            text = html.unescape(text)
+        chunks.append(text)
+    return "\n".join(chunks)
+
+
+def extract_verification_code(text):
+    """从邮件文本里取 6 位数字验证码（优先取“code”附近的，跳过年份类数字）。"""
+    if not text:
+        return ""
+    for m in re.finditer(r"(?i)(?:code|passcode|验证码)[^\d]{0,40}(?<!\d)(\d{6})(?!\d)", text):
+        candidate = m.group(1)
+        if 1900 <= int(candidate) <= 2100:
+            continue
+        return candidate
+    for candidate in re.findall(r"(?<!\d)(\d{6})(?!\d)", text):
+        if 1900 <= int(candidate) <= 2100:
+            continue
+        return candidate
+    return ""
+
+
+def _latest_code_from_gmail(since_dt, used):
+    """连一次 IMAP，返回 since_dt 之后最新的 Enzonic 验证码邮件里的 6 位码。"""
+    since_date = (since_dt - datetime.timedelta(days=1)).strftime("%d-%b-%Y")
+    conn = imaplib.IMAP4_SSL(GMAIL_IMAP_HOST, GMAIL_IMAP_PORT, timeout=25)
+    try:
+        conn.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+        conn.select("INBOX", readonly=True)
+        typ, data = conn.search(None, "FROM", f'"{CODE_FROM_KEYWORD}"', "SINCE", since_date)
+        if typ != "OK" or not data or not data[0]:
+            return ""
+        nums = data[0].split()[-12:]
+        for num in reversed(nums):            # 序号大的更新
+            try:
+                typ, raw = conn.fetch(num, "(BODY.PEEK[])")
+            except Exception:
+                continue
+            if typ != "OK" or not raw or not isinstance(raw[0], tuple):
+                continue
+            try:
+                msg = email.message_from_bytes(raw[0][1])
+            except Exception:
+                continue
+            date_header = msg.get("Date", "")
+            if not date_header:
+                continue
+            try:
+                sent = email.utils.parsedate_to_datetime(date_header)
+            except Exception:
+                continue
+            if sent is None:
+                continue
+            if sent.tzinfo is None:
+                sent = sent.replace(tzinfo=datetime.timezone.utc)
+            if sent < since_dt - datetime.timedelta(seconds=180):
+                continue
+            code = extract_verification_code(_message_text(msg))
+            if not code or code in used:
+                continue
+            return code
+        return ""
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def fetch_email_code(since_dt, used_codes=None, timeout=CODE_WAIT_SECONDS):
+    """轮询 Gmail，直到读到 since_dt 之后的新验证码；失败返回空串。"""
+    if not gmail_code_ready():
+        log("⚠️ 未配置 GMAIL_APP_PASSWORD，无法自动读取邮箱验证码")
+        return ""
+    used = set(c for c in (used_codes or set()) if c)
+    deadline = time.time() + timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        code = ""
+        try:
+            code = _latest_code_from_gmail(since_dt, used)
+        except Exception as exc:
+            log(f"⚠️ 读取 Gmail 失败（第 {attempt} 次轮询）: {type(exc).__name__}: {str(exc)[:120]}")
+        if code:
+            log(f"✅ 已从 Gmail 读取到 6 位验证码（第 {attempt} 次轮询）")
+            return code
+        remain = deadline - time.time()
+        if remain <= 0:
+            break
+        time.sleep(min(CODE_POLL_SECONDS, remain))
+    log(f"❌ {int(timeout)} 秒内未收到新的 Enzonic 验证码邮件")
+    return ""
 
 
 def fmt_left(seconds):
@@ -263,11 +419,18 @@ class Panel:
         if resp.status_code >= 400 or status != "complete" or not sid:
             detail = attempt.get("status") or data.get("errors") or data.get("message") or ""
             log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
+            if status in ("needs_client_trust", "needs_second_factor"):
+                log("ℹ️ 当前设备未受信任，Clerk 要求邮箱验证码")
+                if self._clerk_email_code(clerk, attempt.get("id")):
+                    return True
             if status in ("needs_client_trust", "needs_second_factor", "needs_new_password"):
-                log("ℹ️ 当前设备未受信任，需要邮箱验证码；请配置 CLERK_CLIENT 复用已信任设备")
+                log("ℹ️ 将回退到浏览器登录完成邮箱验证码")
             return False
         log("✅ 密码校验通过")
+        return self._clerk_complete(clerk, sid)
 
+    def _clerk_complete(self, clerk, sid):
+        """激活会话 → 换 token → 向面板换登录态。"""
         user = {}
         try:
             touch = clerk.post(
@@ -282,6 +445,56 @@ class Panel:
         if not token:
             return False
         return self._clerk_exchange(sid, user, token)
+
+    def _clerk_email_code(self, clerk, sign_in_id):
+        """API 路径：对 needs_client_trust 的 sign-in 走 email_code 因子，从 Gmail 读码提交。"""
+        if not sign_in_id:
+            log("⚠️ Clerk 未返回 sign_in id，无法自动提交邮箱验证码")
+            return False
+        if not gmail_code_ready():
+            log("ℹ️ 未配置 GMAIL_APP_PASSWORD，无法自动读取邮箱验证码（可配 CLERK_CLIENT 或应用专用密码）")
+            return False
+
+        since = utc_now()
+        log("📨 请求 Clerk 发送邮箱验证码")
+        try:
+            resp = clerk.post(
+                f"{CLERK_URL}/v1/client/sign_ins/{sign_in_id}/prepare_first_factor?{CLERK_QS}",
+                data={"strategy": "email_code"},
+            )
+            note = ""
+            try:
+                body = resp.json()
+                note = str(body.get("errors") or body.get("message") or "")[:120]
+            except Exception:
+                pass
+            log(f"ℹ️ prepare_first_factor(email_code): HTTP {resp.status_code}"
+                + (f" {note}" if note else ""))
+        except Exception as exc:
+            log(f"⚠️ prepare_first_factor 异常: {type(exc).__name__}: {str(exc)[:120]}")
+
+        code = fetch_email_code(since)
+        if not code:
+            return False
+
+        try:
+            resp = clerk.post(
+                f"{CLERK_URL}/v1/client/sign_ins/{sign_in_id}/attempt_first_factor?{CLERK_QS}",
+                data={"strategy": "email_code", "code": code},
+            )
+            body = resp.json()
+        except Exception as exc:
+            log(f"⚠️ attempt_first_factor 异常: {type(exc).__name__}: {str(exc)[:120]}")
+            return False
+
+        verified = body.get("response") or {}
+        new_status = verified.get("status")
+        new_sid = verified.get("created_session_id")
+        if resp.status_code >= 400 or new_status != "complete" or not new_sid:
+            log(f"❌ 邮箱验证码校验未通过 (HTTP {resp.status_code}, status={new_status})")
+            return False
+        log("✅ 邮箱验证码校验通过")
+        return self._clerk_complete(clerk, new_sid)
 
     def _clerk_session(self):
         clerk = requests.Session()
@@ -635,6 +848,142 @@ return false;
 """
 
 
+# ---- Clerk 新设备邮箱验证码页 (#/client-trust) ----
+
+CODE_PAGE_JS = """
+try {
+    var txt = (document.body && document.body.innerText) || '';
+    if (/Check your email|verification code|Enter the code|验证码/i.test(txt)) return true;
+    if (document.querySelector('input[autocomplete="one-time-code"]')) return true;
+    var boxes = document.querySelectorAll('input[maxlength="1"]');
+    if (boxes.length >= 4) return true;
+    return false;
+} catch (e) { return false; }
+"""
+
+FILL_CODE_JS_TMPL = """
+var code = "__CODE__";
+var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+function fire(el, v) {
+    setter.call(el, v);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+}
+var boxes = Array.prototype.filter.call(document.querySelectorAll('input'), function (el) {
+    return el.type !== 'hidden' && el.type !== 'checkbox' && el.type !== 'radio'
+        && el.maxLength === 1 && !el.disabled && !el.readOnly && el.offsetParent !== null;
+});
+if (boxes.length >= code.length) {
+    for (var i = 0; i < code.length; i++) {
+        boxes[i].focus();
+        fire(boxes[i], code.charAt(i));
+    }
+    boxes[code.length - 1].blur();
+    return boxes.length;
+}
+var single = document.querySelector('input[autocomplete="one-time-code"], input[inputmode="numeric"][maxlength="6"], input[name*="code" i]');
+if (single) {
+    single.focus();
+    fire(single, code);
+    single.blur();
+    return 1;
+}
+return 0;
+"""
+
+CODE_FILLED_JS = """
+var boxes = Array.prototype.filter.call(document.querySelectorAll('input'), function (el) {
+    return el.type !== 'hidden' && el.maxLength === 1 && el.offsetParent !== null;
+});
+if (boxes.length) {
+    var n = 0;
+    for (var i = 0; i < boxes.length; i++) { if (boxes[i].value) n++; }
+    return n;
+}
+var one = document.querySelector('input[autocomplete="one-time-code"], input[inputmode="numeric"][maxlength="6"]');
+return one ? (one.value || '').length : 0;
+"""
+
+CLICK_CODE_CONTINUE_JS = """
+var bs = document.querySelectorAll('button, [role="button"], input[type="submit"]');
+for (var i = 0; i < bs.length; i++) {
+    var t = (bs[i].innerText || bs[i].value || '').replace(/\\s+/g, ' ').trim();
+    if (/^Continue/i.test(t) && !bs[i].disabled) { bs[i].click(); return true; }
+}
+return false;
+"""
+
+CLICK_RESEND_JS = """
+var els = document.querySelectorAll('button, a, [role="button"]');
+for (var i = 0; i < els.length; i++) {
+    var t = (els[i].innerText || '').replace(/\\s+/g, ' ').trim();
+    if (/Resend|重新发送/i.test(t) && !els[i].disabled) {
+        try { els[i].click(); return true; } catch (e) {}
+    }
+}
+return false;
+"""
+
+
+def fill_verification_code(sb, code):
+    """把 6 位验证码填进 Clerk 的分段输入框；先 JS，失败再用键盘。"""
+    filled = js(sb, FILL_CODE_JS_TMPL.replace("__CODE__", code), 0)
+    if filled:
+        log(f"⌨️ 验证码已填入（JS，{filled} 个输入框）")
+    sb.sleep(0.6)
+    if not js(sb, CODE_FILLED_JS, 0):
+        log("⚠️ JS 填码未生效，改用键盘输入")
+        try:
+            boxes = sb.find_elements('input[maxlength="1"]') or []
+            if boxes:
+                boxes[0].click()
+                for ch in code:
+                    sb.driver.switch_to.active_element.send_keys(ch)
+                    time.sleep(0.08)
+            else:
+                sb.type('input[autocomplete="one-time-code"]', code)
+        except Exception as exc:
+            log(f"⚠️ 键盘输入验证码失败: {type(exc).__name__}: {str(exc)[:120]}")
+        sb.sleep(0.6)
+    # 有的情况下 Clerk 不会自动提交，手动点 Continue
+    if js(sb, CODE_FILLED_JS, 0) and js(sb, CODE_PAGE_JS, False):
+        sb.sleep(1.5)
+        if js(sb, CODE_PAGE_JS, False):
+            if not js(sb, CLICK_CODE_CONTINUE_JS, False):
+                log("ℹ️ 未找到 Continue 按钮，等 Clerk 自动提交")
+    return bool(js(sb, CODE_FILLED_JS, 0))
+
+
+def handle_client_trust(sb, since):
+    """停在「Check your email」页时：从 Gmail 读验证码并提交。返回 True 表示已提交并离开该页。"""
+    if not gmail_code_ready():
+        log("ℹ️ 新设备验证页：未配置 GMAIL_APP_PASSWORD，无法自动读取验证码")
+        return False
+    used = set()
+    for attempt in range(1, 3):
+        if attempt > 1:
+            log("🔁 重新请求一封验证码邮件")
+            js(sb, CLICK_RESEND_JS, False)
+            sb.sleep(3)
+            since = utc_now()
+        code = fetch_email_code(since, used_codes=used)
+        if not code:
+            return False
+        used.add(code)
+        fill_verification_code(sb, code)
+        shot(sb, f"07-code-{attempt}")
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            sb.sleep(2)
+            if not js(sb, CODE_PAGE_JS, False):
+                log("✅ 验证码已提交，页面已跳转")
+                return True
+            if wait_turnstile_present(sb, timeout=1):
+                solve_turnstile(sb, timeout=30)
+        log(f"⚠️ 第 {attempt} 次提交验证码后仍在验证页")
+    return False
+
+
 def browser_login():
     from seleniumbase import SB
 
@@ -696,14 +1045,24 @@ def browser_login():
                 sb.click('button:contains("Sign in")', timeout=8)
                 shot(sb, "04-classic-submit")
 
-            deadline = time.time() + 120
+            login_started = utc_now()
+            wait_seconds = 300 if gmail_code_ready() else 120
+            deadline = time.time() + wait_seconds
             next_shot = time.time() + 15
             shots = 0
+            code_handled = False
             while time.time() < deadline:
                 if wait_turnstile_present(sb, timeout=2):
                     solve_turnstile(sb, timeout=45)
                 url = sb.get_current_url() or ""
                 if "/auth/" not in url and "panel.enzonic.com" in url:
+                    break
+                if not code_handled and js(sb, CODE_PAGE_JS, False):
+                    shot(sb, "06-client-trust")
+                    if handle_client_trust(sb, login_started):
+                        code_handled = True
+                        continue
+                    log("❌ 未能完成新设备邮箱验证码，停止等待")
                     break
                 if sb.is_element_present("text:Invalid") or sb.is_element_present("text:incorrect"):
                     break
@@ -714,7 +1073,7 @@ def browser_login():
                 sb.sleep(3)
 
             sb.sleep(2)
-            shot(sb, "06-final")
+            shot(sb, "08-final")
             cookies = sb.driver.get_cookies() or []
             log(f"🍪 浏览器登录结束，URL: {sb.get_current_url()}")
             return cookies
@@ -829,6 +1188,11 @@ def main():
     else:
         log("🍭 未使用代理，直连访问")
 
+    if gmail_code_ready():
+        log(f"📬 Gmail 验证码自动读取已启用（账号 {mask_email(GMAIL_USER)}）")
+    else:
+        log("ℹ️ 未配置 GMAIL_APP_PASSWORD，无法自动读取新设备邮箱验证码")
+
     try:
         log(f"📍 当前出口IP: {current_ip()}")
     except Exception as exc:
@@ -854,7 +1218,9 @@ def main():
 
     if not logged_in:
         log("❌ 登录失败")
-        report("登录失败", ["❌ 状态: 登录失败，请检查账号密码"])
+        hint = ("邮箱验证码自动验证未成功" if gmail_code_ready()
+                else "未配置 GMAIL_APP_PASSWORD，无法自动应对新设备验证码")
+        report("登录失败", [f"❌ 状态: 登录失败（{hint}）"])
         sys.exit(1)
 
     log("✅ 已登录 Enzonic 面板")
