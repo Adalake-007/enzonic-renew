@@ -22,6 +22,7 @@ PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码必填
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 CLERK_CLIENT  = os.environ.get("CLERK_CLIENT") or ""    # Clerk __client cookie，可选；配置后免密码免验证码
+CLERK_EMAIL_CODE_API = os.environ.get("CLERK_EMAIL_CODE_API", "false").lower() == "true"  # 可选：先试 API 发码+验码（Clerk 对 client trust 不一定接受）
 GMAIL_APP_PASSWORD = (os.environ.get("GMAIL_APP_PASSWORD") or "").replace(" ", "").strip()  # Gmail 应用专用密码，用于自动读取 6 位邮箱验证码
 GMAIL_USER    = (os.environ.get("GMAIL_USER") or "").strip() or EMAIL  # 读验证码的 Gmail 账号，默认与 EMAIL 相同
 
@@ -83,6 +84,8 @@ GMAIL_IMAP_PORT   = 993
 CODE_FROM_KEYWORD = "enzonic.com"   # 验证码邮件发件人包含该关键字
 CODE_WAIT_SECONDS = 60              # 单次等待验证码的最长时间
 CODE_POLL_SECONDS = 4               # 轮询间隔
+
+USED_CODES = set()                  # 本次运行已用过的验证码（API 与浏览器路径共享，避免重复使用）
 
 
 def utc_now():
@@ -440,7 +443,7 @@ class Panel:
             log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
             if status in ("needs_client_trust", "needs_second_factor"):
                 log("ℹ️ 当前设备未受信任，Clerk 要求邮箱验证码")
-                if self._clerk_email_code(clerk, attempt):
+                if CLERK_EMAIL_CODE_API and self._clerk_email_code(clerk, attempt):
                     return True
             if status in ("needs_client_trust", "needs_second_factor", "needs_new_password"):
                 log("ℹ️ 将回退到浏览器登录完成邮箱验证码")
@@ -507,6 +510,7 @@ class Panel:
         code = fetch_email_code(since)
         if not code:
             return False
+        USED_CODES.add(code)
 
         try:
             resp = clerk.post(
@@ -990,7 +994,7 @@ def handle_client_trust(sb, since):
     if not gmail_code_ready():
         log("ℹ️ 新设备验证页：未配置 GMAIL_APP_PASSWORD，无法自动读取验证码")
         return False
-    used = set()
+    used = set(USED_CODES)
     for attempt in range(1, 3):
         if attempt > 1:
             log("🔁 重新请求一封验证码邮件")
@@ -1001,6 +1005,7 @@ def handle_client_trust(sb, since):
         if not code:
             return False
         used.add(code)
+        USED_CODES.add(code)
         fill_verification_code(sb, code)
         shot(sb, f"07-code-{attempt}")
         deadline = time.time() + 45
@@ -1086,7 +1091,8 @@ def browser_login():
                 if wait_turnstile_present(sb, timeout=2):
                     solve_turnstile(sb, timeout=45)
                 url = sb.get_current_url() or ""
-                if "/auth/" not in url and "panel.enzonic.com" in url:
+                if "panel.enzonic.com" in url and not any(
+                        part in url for part in ("/auth/", "/sso-callback", "/client-trust")):
                     break
                 if not code_handled and js(sb, CODE_PAGE_JS, False):
                     shot(sb, "06-client-trust")
@@ -1103,7 +1109,7 @@ def browser_login():
                     next_shot = time.time() + 15
                 sb.sleep(3)
 
-            sb.sleep(2)
+            sb.sleep(3)
             shot(sb, "08-final")
             cookies = sb.driver.get_cookies() or []
             log(f"🍪 浏览器登录结束，URL: {sb.get_current_url()}")

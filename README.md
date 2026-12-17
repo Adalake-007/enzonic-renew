@@ -16,6 +16,7 @@
 
 Clerk 对每台新设备都会要求 6 位邮箱验证码。GitHub Actions 每次运行都是新机器，所以配置 `GMAIL_APP_PASSWORD` 后：
 
-1. API 路径遇到 `needs_client_trust` 时，走 `sign_ins/{id}/prepare_first_factor` → 读邮箱 → `attempt_first_factor`；
-2. 若 API 路径不行，浏览器兜底登录停在 `#/client-trust` 页时，会自动轮询 Gmail（最多 60 秒）读出新验证码并填入 6 位输入框提交；
-3. 读码只用 Python 标准库 `imaplib` + `email`，不需要额外依赖；日志里只写“已从 Gmail 读取到 6 位验证码”，不打印验证码、密码或邮件正文。
+1. 密码校验返回 `needs_client_trust` 时，浏览器兜底登录会停在 `#/client-trust` 页，脚本自动轮询 Gmail（最多 60 秒）读出新验证码，填进 6 位输入框并提交，等到页面真正落到面板才导 cookie；
+2. 验证码错误/过期时自动点 Resend 重读一封再试一次；
+3. 读码只用 Python 标准库 `imaplib` + `email`，不需要额外依赖；日志里只写“已从 Gmail 读取到 6 位验证码”，不打印验证码、密码或邮件正文；
+4. 想先试 Clerk 的 API 发码/验码路径（`prepare_first_factor` + `attempt_first_factor`）可额外设 `CLERK_EMAIL_CODE_API=true`（默认关，因为 Clerk 对 client trust 不一定接受 API 提交）。
