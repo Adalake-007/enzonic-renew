@@ -16,6 +16,79 @@ BASE_URL = "https://panel.enzonic.com"
 CLERK_URL = "https://clerk.enzonic.com"
 CLERK_QS = "__clerk_api_version=2026-11-18&_clerk_js_version=6.50.1"
 
+# ---- 瞬时网络故障自动重试 ----
+# requests 的 ConnectionError 已覆盖 RemoteDisconnected / ProtocolError / ProxyError 等；
+# Timeout 覆盖连接超时与读超时；ChunkedEncodingError 是响应体读到一半被掐断。
+NETWORK_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
+RETRY_STATUS = (502, 503, 504)   # 网关类临时错误
+MAX_RETRIES = 3                  # 最多重试 3 次（外加首次请求）
+RETRY_DELAYS = (2, 4, 6)         # 第 1 / 2 / 3 次重试前等待的秒数
+
+
+def _retry_delay(attempt):
+    """attempt 是第几次重试（从 1 开始）。"""
+    return RETRY_DELAYS[min(attempt - 1, len(RETRY_DELAYS) - 1)]
+
+
+def _short_url(url):
+    """日志里只保留路径，去掉查询串，并抹掉 Telegram bot token。"""
+    base = str(url).split("?", 1)[0]
+    return re.sub(r"/bot[^/]+/", "/bot***/", base)
+
+
+def _safe_exc(exc):
+    text = str(exc)
+    text = re.sub(r"bot\d+:[A-Za-z0-9_\-]+", "bot***", text)
+    return text[:160]
+
+
+def request_with_retry(session, method, url, *, retries=MAX_RETRIES, retry_status=True,
+                       timeout=40, **kwargs):
+    """发送 HTTP 请求，遇到瞬时网络错误（及可选 502/503/504）自动重试。
+
+    retries=0 表示不重试；所有重试都失败后原样抛出最后一次的异常，
+    由调用方按原有逻辑处理（不改变非网络错误的报错方式）。
+    """
+    method = method.upper()
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            resp = session.request(method, url, timeout=timeout, **kwargs)
+        except NETWORK_ERRORS as exc:
+            if attempt > retries:
+                raise
+            delay = _retry_delay(attempt)
+            log(f"⚠️ {method} {_short_url(url)} 网络异常（第 {attempt}/{retries} 次重试）: "
+                f"{type(exc).__name__}: {_safe_exc(exc)}，{delay}s 后重试")
+            time.sleep(delay)
+            continue
+        if retry_status and resp.status_code in RETRY_STATUS and attempt <= retries:
+            delay = _retry_delay(attempt)
+            log(f"⚠️ {method} {_short_url(url)} 返回临时错误 HTTP {resp.status_code}"
+                f"（第 {attempt}/{retries} 次重试），{delay}s 后重试")
+            try:
+                resp.close()
+            except Exception:
+                pass
+            time.sleep(delay)
+            continue
+        return resp
+
+
+def _expires_changed(before, after):
+    """比较续期前后的到期时间是否有实质变化（>60 秒）。"""
+    if not before or not after:
+        return False
+    b, a = parse_dt(before), parse_dt(after)
+    if b and a:
+        return abs((a - b).total_seconds()) > 60
+    return str(before) != str(after)
+
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
 PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码必填
@@ -274,15 +347,16 @@ def send_telegram(message):
         return
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     try:
-        requests.post(url, json={
+        # 只在没拿到响应（连接类异常）时重试，不对 HTTP 状态重试，避免重复发多条
+        request_with_retry(requests, "POST", url, retries=MAX_RETRIES, retry_status=False, timeout=15, json={
             "chat_id": TG_CHAT_ID,
             "text": message,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
-        }, timeout=15)
+        })
         log("✅ Telegram 通知已发送")
     except Exception as exc:
-        log(f"❌ Telegram 发送失败: {exc}")
+        log(f"❌ Telegram 发送失败: {type(exc).__name__}: {_safe_exc(exc)}")
 
 
 def report(title, blocks):
@@ -299,7 +373,7 @@ def report(title, blocks):
 
 def current_ip():
     proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
-    resp = requests.get("https://api.ipify.org", timeout=15, proxies=proxies)
+    resp = request_with_retry(requests, "GET", "https://api.ipify.org", retries=2, timeout=15, proxies=proxies)
     return resp.text.strip()
 
 
@@ -330,18 +404,29 @@ class Panel:
         else:
             self.session.headers.pop("X-XSRF-TOKEN", None)
 
-    def request(self, method, path, **kwargs):
+    def request(self, method, path, retry=None, **kwargs):
+        """发面板 API 请求。GET 默认自动重试瞬时故障；POST 默认不重试，
+        只有确认幂等的 POST（登录换取会话等）才传 retry=True，续期 POST 走 renew_with_retry。"""
+        method = method.upper()
+        if retry is None:
+            retry = method in ("GET", "HEAD", "OPTIONS")
         self._sync_xsrf()
         url = path if path.startswith("http") else BASE_URL + path
-        resp = self.session.request(method, url, timeout=40, **kwargs)
+        resp = request_with_retry(
+            self.session, method, url,
+            retries=MAX_RETRIES if retry else 0,
+            retry_status=bool(retry),
+            timeout=kwargs.pop("timeout", 40),
+            **kwargs,
+        )
         self._sync_xsrf()
         return resp
 
     def get(self, path, **kwargs):
         return self.request("GET", path, **kwargs)
 
-    def post(self, path, json_body=None, **kwargs):
-        return self.request("POST", path, json=json_body, **kwargs)
+    def post(self, path, json_body=None, retry=None, **kwargs):
+        return self.request("POST", path, retry=retry, json=json_body, **kwargs)
 
     def apply_cookies(self, cookies):
         count = 0
@@ -382,7 +467,7 @@ class Panel:
         clerk.cookies.set("__client", CLERK_CLIENT, domain="clerk.enzonic.com", path="/")
 
         try:
-            resp = clerk.get(f"{CLERK_URL}/v1/client?{CLERK_QS}")
+            resp = self._clerk_request(clerk, "GET", f"{CLERK_URL}/v1/client?{CLERK_QS}")
         except Exception as exc:
             log(f"❌ 读取 Clerk client 异常: {exc}")
             return False
@@ -421,7 +506,8 @@ class Panel:
         clerk = self._clerk_session()
 
         try:
-            resp = clerk.post(
+            resp = self._clerk_request(
+                clerk, "POST",
                 f"{CLERK_URL}/v1/client/sign_ins?{CLERK_QS}",
                 data={"identifier": EMAIL, "password": PASSWORD},
             )
@@ -455,7 +541,8 @@ class Panel:
         """激活会话 → 换 token → 向面板换登录态。"""
         user = {}
         try:
-            touch = clerk.post(
+            touch = self._clerk_request(
+                clerk, "POST",
                 f"{CLERK_URL}/v1/client/sessions/{sid}/touch?{CLERK_QS}",
                 data={"active_organization_id": "", "intent": "select_session"},
             )
@@ -487,7 +574,8 @@ class Panel:
             payload["email_address_id"] = email_address_id
         prepared = None
         try:
-            resp = clerk.post(
+            resp = self._clerk_request(
+                clerk, "POST",
                 f"{CLERK_URL}/v1/client/sign_ins/{sign_in_id}/prepare_first_factor?{CLERK_QS}",
                 data=payload,
             )
@@ -513,7 +601,8 @@ class Panel:
         USED_CODES.add(code)
 
         try:
-            resp = clerk.post(
+            resp = self._clerk_request(
+                clerk, "POST",
                 f"{CLERK_URL}/v1/client/sign_ins/{sign_in_id}/attempt_first_factor?{CLERK_QS}",
                 data={"strategy": "email_code", "code": code},
             )
@@ -543,12 +632,22 @@ class Panel:
             clerk.proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER}
         return clerk
 
+    def _clerk_request(self, clerk, method, url, retry=True, **kwargs):
+        """Clerk 的请求也走瞬时网络错误重试（登录相关 POST 均可安全重发）。"""
+        return request_with_retry(
+            clerk, method, url,
+            retries=MAX_RETRIES if retry else 0,
+            retry_status=bool(retry),
+            timeout=kwargs.pop("timeout", 40),
+            **kwargs,
+        )
+
     def _clerk_token(self, clerk, sid):
         token = ""
         for url in (f"{CLERK_URL}/v1/client/sessions/{sid}/tokens?{CLERK_QS}",
                     f"{CLERK_URL}/v1/client/sessions/{sid}/tokens"):
             try:
-                resp = clerk.post(url, data={})
+                resp = self._clerk_request(clerk, "POST", url, data={})
                 body = resp.json() if resp.content else {}
             except Exception as exc:
                 log(f"⚠️ 获取 Clerk token 异常: {exc}")
@@ -575,7 +674,7 @@ class Panel:
         try:
             self.get("/sanctum/csrf-cookie")
             resp = self.post(
-                "/auth/clerk", payload,
+                "/auth/clerk", payload, retry=True,
                 headers={"X-Device-Fingerprint": "fp_" + secrets.token_hex(16)},
             )
         except Exception as exc:
@@ -600,7 +699,7 @@ class Panel:
         log("🔐 使用面板账号密码登录")
         try:
             self.get("/sanctum/csrf-cookie")
-            resp = self.post("/auth/login", {"user": EMAIL, "password": PASSWORD})
+            resp = self.post("/auth/login", {"user": EMAIL, "password": PASSWORD}, retry=True)
         except Exception as exc:
             log(f"❌ 登录请求异常: {exc}")
             return False
@@ -650,7 +749,8 @@ class Panel:
         return data if isinstance(data, dict) and data.get("object") == "discord_bot_status" else None
 
     def renew(self, uuid, token):
-        resp = self.post(f"/api/client/servers/{uuid}/bot/renew", {"token": token})
+        # 续期是写操作，不在这里无条件重试；先由 renew_with_retry 确认上一次未生效再重发
+        resp = self.post(f"/api/client/servers/{uuid}/bot/renew", {"token": token}, retry=False)
         try:
             data = resp.json()
         except Exception:
@@ -662,6 +762,43 @@ class Panel:
                 data if isinstance(data, dict) else {},
             )
         return data if isinstance(data, dict) else {}
+
+    def renew_with_retry(self, uuid, token, before_expires=None):
+        """提交续期（POST，非幂等）。遇到瞬时网络错误或 502/503/504 时，
+        先等几秒再查一次服务器状态：上一次请求已经生效就直接当作成功返回，不再重复提交；
+        确认没生效才重试。最多重试 MAX_RETRIES 次，退避 RETRY_DELAYS。"""
+        for attempt in range(1, MAX_RETRIES + 2):
+            try:
+                return self.renew(uuid, token)
+            except PanelError as exc:
+                if exc.status not in RETRY_STATUS or attempt > MAX_RETRIES:
+                    raise
+                problem = f"HTTP {exc.status}: {str(exc)[:120]}"
+            except NETWORK_ERRORS as exc:
+                if attempt > MAX_RETRIES:
+                    raise
+                problem = f"{type(exc).__name__}: {_safe_exc(exc)}"
+            delay = _retry_delay(attempt)
+            log(f"⚠️ 提交续期请求遇到瞬时故障（第 {attempt}/{MAX_RETRIES} 次重试），"
+                f"{delay}s 后先确认状态: {problem}")
+            time.sleep(delay)
+            fresh = None
+            try:
+                fresh = self.bot_status(uuid)
+            except Exception as exc:
+                log(f"⚠️ 重试前查询续期状态失败: {type(exc).__name__}: {str(exc)[:120]}")
+            renewal = (fresh or {}).get("renewal") or {}
+            new_expires = renewal.get("expires_at")
+            if fresh is not None and _expires_changed(before_expires, new_expires) and not renewal.get("can_renew"):
+                log(f"✅ 续期状态已更新（{fmt_dt(before_expires)} → {fmt_dt(new_expires)}），"
+                    "上一次请求其实已生效，不再重复提交")
+                return {
+                    "expires_at": new_expires,
+                    "next_renew_at": renewal.get("next_renew_at"),
+                    "_confirmed_after_retry": True,
+                }
+            log("ℹ️ 续期尚未生效，重新提交续期请求")
+        raise PanelError("续期重试次数已用尽", None)
 
 
 # ---------------- 浏览器兜底登录 (Clerk) ----------------
@@ -1171,7 +1308,7 @@ def renew_one(panel, server):
     time.sleep(dwell)
 
     try:
-        result = panel.renew(uuid, token)
+        result = panel.renew_with_retry(uuid, token, before)
     except PanelError as exc:
         reason = exc.payload.get("reason")
         if reason == "cooldown":
